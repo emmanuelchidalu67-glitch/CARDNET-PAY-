@@ -27,11 +27,31 @@ import { ensureDefaultsSeeded, getSettingsMap } from '../seed.ts';
 
 const router = Router();
 
-function normalizeGhanaPhone(raw: string): string | null {
-  const digits = raw.replace(/[\s\-()]/g, '');
-  if (/^\+233[235][0-9]{8}$/.test(digits)) return digits;
-  if (/^233[235][0-9]{8}$/.test(digits)) return `+${digits}`;
-  if (/^0[235][0-9]{8}$/.test(digits)) return `+233${digits.slice(1)}`;
+function normalizePhone(raw: string, country = 'Ghana'): string | null {
+  let cleaned = raw.trim().replace(/[\s\-().]/g, '');
+  if (!cleaned) return null;
+  if (cleaned.startsWith('00')) {
+    cleaned = `+${cleaned.slice(2)}`;
+  }
+
+  // Handle accidental leading 0 after Ghana country code (+233024... or 233024...)
+  if (/^\+2330[0-9]{9}$/.test(cleaned)) {
+    return `+233${cleaned.slice(5)}`;
+  }
+  if (/^2330[0-9]{9}$/.test(cleaned)) {
+    return `+233${cleaned.slice(4)}`;
+  }
+
+  if (/^\+233[0-9]{9}$/.test(cleaned)) return cleaned;
+  if (/^233[0-9]{9}$/.test(cleaned)) return `+${cleaned}`;
+  if (/^0[0-9]{9}$/.test(cleaned)) return `+233${cleaned.slice(1)}`;
+  if (/^[235][0-9]{8}$/.test(cleaned)) return `+233${cleaned}`;
+
+  if (country.toLowerCase() !== 'ghana') {
+    if (/^\+[1-9][0-9]{6,14}$/.test(cleaned)) return cleaned;
+    if (/^[1-9][0-9]{7,14}$/.test(cleaned)) return `+${cleaned}`;
+  }
+
   return null;
 }
 
@@ -87,8 +107,8 @@ router.post('/init-admin', async (req, res) => {
     const cleanFull = String(fullName || `${cleanFirst} ${cleanLast}`).trim();
     const cleanUsername = sanitizeUsername(String(username || ''));
     const cleanEmail = String(email || '').trim().toLowerCase();
-    const cleanPhone = normalizeGhanaPhone(String(phone || ''));
     const cleanCountry = String(country || 'Ghana').trim() || 'Ghana';
+    const cleanPhone = normalizePhone(String(phone || ''), cleanCountry);
     const rawPassword = String(password || '');
     const rawConfirm = String(confirmPassword || '');
 
@@ -106,7 +126,7 @@ router.post('/init-admin', async (req, res) => {
     }
     if (!cleanPhone) {
       res.status(400).json({
-        error: 'Enter a valid Ghana phone number starting with +233 or 0 (e.g. +233241234567).',
+        error: 'Enter a valid phone number (e.g. +233241234567 or 0241234567).',
       });
       return;
     }
@@ -247,8 +267,8 @@ router.post('/register', async (req, res) => {
     const cleanFull = String(fullName || `${cleanFirst} ${cleanLast}`).trim();
     const cleanUsername = sanitizeUsername(String(username || ''));
     const cleanEmail = String(email || '').trim().toLowerCase();
-    const cleanPhone = normalizeGhanaPhone(String(phone || ''));
     const cleanCountry = String(country || 'Ghana').trim() || 'Ghana';
+    const cleanPhone = normalizePhone(String(phone || ''), cleanCountry);
     const rawPassword = String(password || '');
     const rawConfirm = String(confirmPassword || '');
     const cleanReferralInput = String(referralCode || '').trim().toUpperCase();
@@ -271,7 +291,10 @@ router.post('/register', async (req, res) => {
     }
     if (!cleanPhone) {
       res.status(400).json({
-        error: 'Enter a valid Ghana phone number (+233XXXXXXXXX or 0XXXXXXXXX).',
+        error:
+          cleanCountry.toLowerCase() === 'ghana'
+            ? 'Enter a valid Ghana phone number (e.g. +233241234567 or 0241234567).'
+            : 'Enter a valid international phone number including country code (e.g. +2348012345678).',
       });
       return;
     }
@@ -489,15 +512,31 @@ router.post('/login', async (req, res) => {
       return;
     }
 
+    const sanitizedIdent = sanitizeUsername(cleanIdent);
     const rows = await db
       .select()
       .from(users)
-      .where(or(eq(users.email, cleanIdent), eq(users.username, cleanIdent)))
+      .where(
+        or(
+          eq(users.email, cleanIdent),
+          eq(users.username, cleanIdent),
+          ...(sanitizedIdent && sanitizedIdent !== cleanIdent
+            ? [eq(users.username, sanitizedIdent)]
+            : [])
+        )
+      )
       .limit(1);
 
     const user = rows[0];
-    if (!user || !user.passwordHash) {
-      res.status(401).json({ error: 'Invalid credentials.' });
+    if (!user) {
+      res.status(401).json({ error: 'Invalid email, username, or password.' });
+      return;
+    }
+    if (!user.passwordHash) {
+      res.status(401).json({
+        error:
+          "This account was registered with Google Sign-In. Click 'Continue with Google' or use 'Forgot password?' to set a password.",
+      });
       return;
     }
 
@@ -593,8 +632,16 @@ router.post('/firebase-session', async (req, res) => {
       return;
     }
 
-    const decoded = await adminAuth.verifyIdToken(idToken);
-    const email = (decoded.email || '').toLowerCase();
+    let decoded;
+    try {
+      decoded = await adminAuth.verifyIdToken(idToken);
+    } catch (verifyErr) {
+      console.error('Firebase ID token verification failed:', verifyErr);
+      res.status(401).json({ error: 'Google sign-in token could not be verified. Please try again.' });
+      return;
+    }
+
+    const email = (decoded.email || '').trim().toLowerCase();
     if (!email) {
       res.status(400).json({ error: 'Google account must provide an email address.' });
       return;
@@ -605,18 +652,18 @@ router.post('/firebase-session', async (req, res) => {
       .toUpperCase();
 
     const resultUser = await db.transaction(async (tx) => {
-      const existing = await tx
+      const byUid = await tx
         .select()
         .from(users)
-        .where(or(eq(users.uid, decoded.uid), eq(users.email, email)))
+        .where(eq(users.uid, decoded.uid))
         .limit(1);
 
-      if (existing.length > 0) {
-        const u = existing[0];
-        if (u.uid !== decoded.uid) {
+      if (byUid.length > 0) {
+        const u = byUid[0];
+        if (decoded.picture && u.avatarUrl !== decoded.picture) {
           const [updated] = await tx
             .update(users)
-            .set({ uid: decoded.uid, avatarUrl: decoded.picture || u.avatarUrl, updatedAt: new Date() })
+            .set({ avatarUrl: decoded.picture, updatedAt: new Date() })
             .where(eq(users.id, u.id))
             .returning();
           return updated;
@@ -624,12 +671,33 @@ router.post('/firebase-session', async (req, res) => {
         return u;
       }
 
+      const byEmail = await tx
+        .select()
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+
+      if (byEmail.length > 0) {
+        const u = byEmail[0];
+        const [updated] = await tx
+          .update(users)
+          .set({
+            uid: decoded.uid,
+            avatarUrl: decoded.picture || u.avatarUrl,
+            updatedAt: new Date(),
+          })
+          .where(eq(users.id, u.id))
+          .returning();
+        return updated;
+      }
+
       const displayName = (decoded.name || email.split('@')[0] || 'CARDNET User').trim();
       const parts = displayName.split(/\s+/);
       const firstName = parts[0] || 'CARDNET';
       const lastName = parts.slice(1).join(' ') || 'Member';
-      const baseUsername = sanitizeUsername(email.split('@')[0] || 'member');
-      const uniqueUsername = `${baseUsername}${crypto.randomBytes(2).toString('hex')}`;
+      const rawPrefix = sanitizeUsername(email.split('@')[0] || '');
+      const baseUsername = rawPrefix.length >= 2 ? rawPrefix.slice(0, 18) : 'member';
+      const uniqueUsername = `${baseUsername}${crypto.randomBytes(3).toString('hex')}`;
 
       let referrerId: number | null = null;
       if (referralInput) {
@@ -732,8 +800,8 @@ router.post('/firebase-session', async (req, res) => {
       },
     });
   } catch (err) {
-    console.error('Firebase session error:', err);
-    res.status(401).json({ error: 'Google authentication could not be verified.' });
+    console.error('Firebase session database error:', err);
+    res.status(500).json({ error: 'Unable to complete Google sign-in session. Please try again.' });
   }
 });
 

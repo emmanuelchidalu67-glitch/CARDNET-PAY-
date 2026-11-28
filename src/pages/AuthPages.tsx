@@ -13,11 +13,36 @@ import {
   ShieldCheck,
   User,
 } from 'lucide-react';
-import { signInWithPopup } from 'firebase/auth';
+import {
+  signInWithPopup,
+  signInWithRedirect,
+} from 'firebase/auth';
 import { BrandLogo } from '../components/BrandLogo';
 import { apiFetch } from '../lib/api';
 import { auth, googleAuthProvider } from '../lib/firebase';
 import type { AppView, UserProfile } from '../types';
+
+function formatGoogleAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'Google sign-in popup was closed before completing. Please try again.';
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'Browser blocked the Google sign-in popup. Please allow popups or try again.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return `Domain "${host}" is not authorized in Firebase Authentication yet. Add it to Firebase Authorized Domains or sign in with email and password.`;
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error during Google sign-in. Check your connection and try again.';
+  }
+  return err instanceof Error ? err.message : 'Google Sign-In failed. Please try again.';
+}
 
 interface AuthPagesProps {
   mode: 'login' | 'register' | 'forgot-password' | 'init-admin';
@@ -94,7 +119,7 @@ export function AuthPages({
     try {
       const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ identifier, password: loginPassword, rememberMe }),
+        body: JSON.stringify({ identifier: identifier.trim(), password: loginPassword, rememberMe }),
       });
       onAuthenticated(res.token, res.user);
     } catch (err: unknown) {
@@ -107,22 +132,30 @@ export function AuthPages({
   async function handleRegisterSubmit(e: FormEvent) {
     e.preventDefault();
     setError('');
+    if (!termsAccepted) {
+      setError('You must accept the CARDNET PAY terms and conditions.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError('Password and confirmation do not match.');
+      return;
+    }
     setLoading(true);
     try {
       const endpoint = mode === 'init-admin' ? '/api/auth/init-admin' : '/api/auth/register';
       const res = await apiFetch<{ token: string; user: UserProfile }>(endpoint, {
         method: 'POST',
         body: JSON.stringify({
-          firstName,
-          lastName,
-          fullName,
-          username,
-          email,
-          phone,
+          firstName: firstName.trim(),
+          lastName: lastName.trim(),
+          fullName: fullName.trim(),
+          username: username.trim(),
+          email: email.trim(),
+          phone: phone.trim(),
           country,
           password,
           confirmPassword,
-          referralCode: mode === 'register' ? referralCode : undefined,
+          referralCode: mode === 'register' ? referralCode.trim() : undefined,
           termsAccepted,
           initKey: mode === 'init-admin' ? initKey : undefined,
         }),
@@ -143,11 +176,27 @@ export function AuthPages({
       const idToken = await result.user.getIdToken();
       const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/firebase-session', {
         method: 'POST',
-        body: JSON.stringify({ idToken, referralCode }),
+        body: JSON.stringify({ idToken, referralCode: referralCode.trim() }),
       });
       onAuthenticated(res.token, res.user);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Google Sign-In was cancelled or failed.');
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        try {
+          await signInWithRedirect(auth, googleAuthProvider);
+          return;
+        } catch (redirectErr: unknown) {
+          setError(formatGoogleAuthError(redirectErr));
+          return;
+        }
+      }
+      setError(formatGoogleAuthError(err));
     } finally {
       setLoading(false);
     }
@@ -424,7 +473,7 @@ export function AuthPages({
                         type="text"
                         required
                         value={username}
-                        onChange={(e) => setUsername(e.target.value)}
+                        onChange={(e) => setUsername(e.target.value.replace(/\s+/g, ''))}
                         placeholder="kwame_gh"
                         className="w-full rounded-xl border border-slate-300 py-2.5 pl-9 pr-3.5 text-sm focus:border-[#2459E9] focus:outline-none"
                       />
@@ -449,7 +498,7 @@ export function AuthPages({
                 <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                   <div>
                     <label className="block text-xs font-medium text-slate-700">
-                      Ghana phone number (+233)
+                      Phone number (+233 / Intl)
                     </label>
                     <div className="relative mt-1">
                       <Phone className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -458,7 +507,7 @@ export function AuthPages({
                         required
                         value={phone}
                         onChange={(e) => setPhone(e.target.value)}
-                        placeholder="+233241234567"
+                        placeholder="+233241234567 or 0241234567"
                         className="w-full rounded-xl border border-slate-300 py-2.5 pl-9 pr-3.5 text-sm font-mono focus:border-[#2459E9] focus:outline-none"
                       />
                     </div>

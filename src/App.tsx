@@ -12,8 +12,10 @@ import {
   Users,
   Zap,
 } from 'lucide-react';
+import { getRedirectResult, signOut } from 'firebase/auth';
 import { BrandLogo } from './components/BrandLogo';
 import { apiFetch, setAuthToken } from './lib/api';
+import { auth } from './lib/firebase';
 import { AdminDashboard } from './pages/AdminDashboard';
 import { AuthPages } from './pages/AuthPages';
 import {
@@ -94,11 +96,33 @@ export default function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const refParam = params.get('ref');
-    if (refParam) {
-      setInitialReferralCode(refParam.trim().toUpperCase());
+    const cleanRef = refParam ? refParam.trim().toUpperCase() : '';
+    if (cleanRef) {
+      setInitialReferralCode(cleanRef);
     }
     void loadPublicBootstrap();
-  }, [loadPublicBootstrap]);
+
+    void (async () => {
+      try {
+        const redirectResult = await getRedirectResult(auth);
+        if (!redirectResult?.user) return;
+        const idToken = await redirectResult.user.getIdToken();
+        const res = await apiFetch<{ token: string; user: UserProfile }>(
+          '/api/auth/firebase-session',
+          {
+            method: 'POST',
+            body: JSON.stringify({ idToken, referralCode: cleanRef }),
+          }
+        );
+        setAuthToken(res.token);
+        setUser(res.user);
+        setView('home');
+        await loadWalletOverview();
+      } catch {
+        // Ignore silent redirect check failures on initial load
+      }
+    })();
+  }, [loadPublicBootstrap, loadWalletOverview]);
 
   async function handleAuthenticated(token: string, authedUser: UserProfile) {
     setAuthToken(token);
@@ -114,6 +138,7 @@ export default function App() {
     setRecentTransactions([]);
     setNotifications([]);
     setView('showcase');
+    void signOut(auth).catch(() => {});
   }
 
   async function handleMarkNotificationsRead() {
