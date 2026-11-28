@@ -1,0 +1,6 @@
+{
+  "name": "CARDNET PAY",
+  "description": "Financial services, GHS digital wallet, utility payments, BPC issuance, 5-hour rewards, and 3-level referral platform for Ghana.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
